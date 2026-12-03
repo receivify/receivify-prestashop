@@ -1,0 +1,107 @@
+/*
+ * Receivify coin picker — radio cards with each coin's logo and a network badge.
+ * GENERATED copy: the source is scripts/plugin-assets/receivify-coins.css in the
+ * Receivify repo (scripts/build-plugin-assets.mjs copies it into every plugin).
+ * Restyle it with the --receivify-* variables below rather than editing it.
+ */
+.receivify-sr {
+  position: absolute !important; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+}
+/*
+ * COIN PICKER (checkout payment box, block checkout and order-pay page).
+ * Radio cards: logo + symbol + network, with the network as a small badge on
+ * the logo. Every value comes from a variable with a fallback, because on the
+ * checkout page the picker is NOT inside .receivify-checkout:
+ *
+ *   .receivify-coins {
+ *     --receivify-coin-columns: 2;        (cards per row; auto-fills by default)
+ *     --receivify-accent: #0a7cff;        (selected border + focus ring)
+ *     --receivify-coin-bg: #fff;
+ *     --receivify-coin-selected-bg: #f0f6ff;
+ *   }
+ */
+.receivify-coins {
+  border: 0; padding: 0; margin: 12px 0 4px; min-width: 0;
+  font-family: var(--receivify-font, inherit); color: var(--receivify-text, inherit);
+}
+.receivify-coins__legend { font-weight: 600; font-size: .95em; padding: 0; margin: 0 0 8px; }
+.receivify-coins__grid {
+  display: grid; gap: var(--receivify-coin-gap, 8px);
+  grid-template-columns: repeat(var(--receivify-coin-columns, auto-fill), minmax(var(--receivify-coin-min, 148px), 1fr));
+}
+.receivify-coin {
+  position: relative; display: flex; align-items: center; gap: 10px; margin: 0; cursor: pointer;
+  min-height: 52px; padding: 9px 12px; line-height: 1.2;
+  background: var(--receivify-coin-bg, #fff);
+  border: 1px solid var(--receivify-border, #e5e7eb); border-radius: var(--receivify-radius, 10px);
+  transition: border-color .15s, box-shadow .15s, background-color .15s;
+}
+.receivify-coin:hover { border-color: var(--receivify-muted, #6b7280); }
+/* The radio stays in the accessibility tree and keyboard order; only its dot is hidden. */
+.receivify-coin__input {
+  position: absolute; opacity: 0; width: 1px; height: 1px; margin: 0; pointer-events: none;
+}
+.receivify-coin:has(.receivify-coin__input:checked) {
+  border-color: var(--receivify-accent, #111827);
+  box-shadow: 0 0 0 1px var(--receivify-accent, #111827);
+  background: var(--receivify-coin-selected-bg, var(--receivify-coin-bg, #fff));
+}
+.receivify-coin:has(.receivify-coin__input:focus-visible) {
+  outline: 2px solid var(--receivify-accent, #111827); outline-offset: 2px;
+}
+.receivify-coin__icon { position: relative; flex: none; width: 32px; height: 32px; }
+.receivify-coin__logo { display: block; width: 32px; height: 32px; border-radius: 50%; }
+.receivify-coin__logo--text {
+  display: flex; align-items: center; justify-content: center; font-weight: 700;
+  background: var(--receivify-surface, #f6f7f9); color: var(--receivify-muted, #6b7280);
+}
+.receivify-coin__badge {
+  position: absolute; right: -4px; bottom: -4px; width: 16px; height: 16px; border-radius: 50%;
+  background: #fff; box-shadow: 0 0 0 2px var(--receivify-coin-bg, #fff);
+}
+.receivify-coin__text { display: flex; flex-direction: column; min-width: 0; }
+.receivify-coin__symbol { font-weight: 600; }
+.receivify-coin__network {
+  font-size: .8em; color: var(--receivify-muted, #6b7280);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+@media (max-width: 420px) { .receivify-coins__grid { grid-template-columns: 1fr 1fr; } }
+@media (prefers-reduced-motion: reduce) { .receivify-coin { transition: none; } }
+/*
+ * CATEGORIES, SEARCH AND LAYOUTS (plugin 1.4 / 1.3 family).
+ *   .receivify-coins__search        the filter box (shown above 8 coins)
+ *   .receivify-coins__group         one category: a title + its own grid
+ *   .receivify-coins--list          one card per row, name and network inline
+ *   .receivify-coins--compact       a <select> instead of cards
+ *   .receivify-coins--no-logos      hide the coin logos
+ *   .receivify-coins--no-badges     hide the network badges
+ *   .receivify-coins--names         show the coin's full name under the symbol
+ */
+.receivify-coins__search {
+  display: block; width: 100%; box-sizing: border-box; margin: 0 0 10px; padding: 8px 10px;
+  font: inherit; color: inherit; background: var(--receivify-coin-bg, #fff);
+  border: 1px solid var(--receivify-border, #e5e7eb); border-radius: var(--receivify-radius, 10px);
+}
+.receivify-coins__search:focus-visible { outline: 2px solid var(--receivify-accent, #111827); outline-offset: 1px; }
+.receivify-coins__group { margin: 0 0 12px; }
+.receivify-coins__group:last-child { margin-bottom: 0; }
+.receivify-coins__group-title {
+  margin: 0 0 6px; font-size: .75em; font-weight: 600; letter-spacing: .06em; text-transform: uppercase;
+  color: var(--receivify-muted, #6b7280);
+}
+.receivify-coins__group[hidden], .receivify-coin[hidden], .receivify-coins__empty[hidden] { display: none !important; }
+.receivify-coins__empty { margin: 4px 0; font-size: .9em; color: var(--receivify-muted, #6b7280); }
+.receivify-coin__name { display: none; font-size: .8em; color: var(--receivify-muted, #6b7280); }
+.receivify-coins--names .receivify-coin__name { display: block; }
+.receivify-coins--list .receivify-coins__grid { grid-template-columns: 1fr; }
+.receivify-coins--list .receivify-coin { min-height: 44px; padding: 7px 12px; }
+.receivify-coins--list .receivify-coin__text { flex-direction: row; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; }
+.receivify-coins--no-logos .receivify-coin__icon { display: none; }
+.receivify-coins--no-badges .receivify-coin__badge { display: none; }
+.receivify-coins__select {
+  display: block; width: 100%; box-sizing: border-box; padding: 8px 10px; font: inherit; color: inherit;
+  background: var(--receivify-coin-bg, #fff);
+  border: 1px solid var(--receivify-border, #e5e7eb); border-radius: var(--receivify-radius, 10px);
+}
+@media (max-width: 420px) { .receivify-coins--list .receivify-coins__grid { grid-template-columns: 1fr; } }

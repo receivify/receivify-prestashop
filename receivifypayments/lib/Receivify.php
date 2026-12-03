@@ -273,11 +273,140 @@ class ReceivifyList implements IteratorAggregate, Countable
     }
 }
 
+/* ----------------------------------------------------------- payout gate */
+
+/**
+ * Which assets can be invoiced right now because a payout address is active
+ * for them (`payout_ready` in the authenticated GET /api/v1/assets), with the
+ * cache policy every cart plugin shares:
+ *
+ *   - fresh for 5 minutes (FRESH), then re-read;
+ *   - if Receivify is unreachable, the last known answer is kept for up to an
+ *     hour (STALE_MAX); after that NOTHING is ready (fail safe: a coin is never
+ *     offered on a guess);
+ *   - a server that does not report `payout_ready` yet means "no gating" (null).
+ *
+ * Storage is yours: $load returns the saved state array (or null), $save
+ * stores it. Keep it out of any public directory; it holds no secrets.
+ */
+class ReceivifyPayoutGate
+{
+    const FRESH = 300;
+    const STALE_MAX = 3600;
+    const HIDDEN_MAX = 900;   // Fee Guard: a hidden-pairs answer older than 15 minutes is ignored
+
+    /** @var Receivify */
+    private $client;
+    /** @var callable */
+    private $load;
+    /** @var callable */
+    private $save;
+
+    public function __construct(Receivify $client, callable $load, callable $save)
+    {
+        $this->client = $client;
+        $this->load = $load;
+        $this->save = $save;
+    }
+
+    /**
+     * Lowercase asset symbols that are payout-ready, or null when the server
+     * does not report readiness (offer everything, as before).
+     *
+     * @return string[]|null
+     */
+    public function readySymbols(bool $force = false): ?array
+    {
+        $now = time();
+        $state = call_user_func($this->load);
+        $state = is_array($state) ? $state : null;
+        if (!$force && $state && isset($state['checked_at']) && $now - (int) $state['checked_at'] < self::FRESH) {
+            return self::decide($state, $now);
+        }
+        try {
+            $ready = null;
+            $list = $this->client->listAccountAssets();
+            foreach ($list->data as $a) {
+                if (!is_array($a) || !array_key_exists('payout_ready', $a)) {
+                    continue;
+                }
+                if ($ready === null) {
+                    $ready = [];
+                }
+                if ($a['payout_ready'] === true && !empty($a['symbol'])) {
+                    $ready[] = strtolower((string) $a['symbol']);
+                }
+            }
+            // Fee Guard (opt-in, server side): the pair ids the merchant's customers are not offered right now.
+            $hidden = [];
+            if (isset($list->raw['fee_guard']['hidden']) && is_array($list->raw['fee_guard']['hidden'])) {
+                foreach ($list->raw['fee_guard']['hidden'] as $id) {
+                    if (is_string($id) && $id !== '') {
+                        $hidden[] = strtolower($id);
+                    }
+                }
+            }
+            $state = ['fetched_at' => $now, 'checked_at' => $now, 'ready' => $ready, 'hidden' => $hidden];
+        } catch (ReceivifyException $e) {
+            $state = $state ?: ['fetched_at' => 0, 'ready' => []];
+            $state['checked_at'] = $now;   // retry after FRESH, not on every page view
+        }
+        call_user_func($this->save, $state);
+        return self::decide($state, $now);
+    }
+
+    /**
+     * Fee Guard: lowercase pair ids (the tickers a store ticks, e.g. `usdt_tron`) hidden from this merchant's
+     * customers right now because their network fee is unusually high. `[]` when the server reports none,
+     * when it does not know Fee Guard, when the state was never read, or when it is older than HIDDEN_MAX
+     * (fail open: a stale answer never hides a coin).
+     *
+     * @return string[]
+     */
+    public function hiddenPairs(): array
+    {
+        $state = call_user_func($this->load);
+        if (!is_array($state) || empty($state['fetched_at']) || !isset($state['hidden']) || !is_array($state['hidden'])) {
+            return [];
+        }
+        if (time() - (int) $state['fetched_at'] > self::HIDDEN_MAX) {
+            return [];
+        }
+        return array_values(array_map('strval', $state['hidden']));
+    }
+
+    /** Forget the freshness (e.g. after a `payout_address_missing` refusal): the next call re-reads. */
+    public function invalidate(): void
+    {
+        $state = call_user_func($this->load);
+        if (is_array($state)) {
+            $state['checked_at'] = 0;
+            call_user_func($this->save, $state);
+        }
+    }
+
+    /** Is this asset symbol payout-ready (or is readiness not reported)? */
+    public function isReady(string $symbol, bool $force = false): bool
+    {
+        $ready = $this->readySymbols($force);
+        return $ready === null || in_array(strtolower($symbol), $ready, true);
+    }
+
+    private static function decide(array $state, int $now): ?array
+    {
+        $fetched = isset($state['fetched_at']) ? (int) $state['fetched_at'] : 0;
+        if ($fetched === 0 || $now - $fetched > self::STALE_MAX) {
+            return [];   // never read, or unreachable for over an hour: offer nothing
+        }
+        return array_key_exists('ready', $state) && is_array($state['ready']) ? array_values(array_map('strval', $state['ready'])) : null;
+    }
+}
+
 /* ------------------------------------------------------------------ client */
 
 class Receivify
 {
-    const VERSION = '2.0.0';
+    const VERSION = '2.3.0';
 
     /** Default replay window for webhook timestamps, in seconds. */
     const DEFAULT_TOLERANCE_SECONDS = 300;
@@ -433,6 +562,12 @@ class Receivify
      *     'asset'        => 'btc',
      *     'reference'    => (string) $orderId,
      *     'callback_url' => 'https://store.example/receivify-webhook',
+     *     // optional: where the hosted checkout sends the payer back to (https only)
+     *     'return_url'   => 'https://store.example/order/' . $orderId . '/thanks',
+     *     'cancel_url'   => 'https://store.example/cart',
+     *     // optional: seconds the hosted paid screen waits before returning to return_url
+     *     // (0-30, default 3; 0 = show only a "Back to store" button)
+     *     'return_redirect_seconds' => 3,
      *     'metadata'     => ['order_id' => $orderId],
      *     // optional: true = payer covers the commission; omit to use the account default
      *     'add_fee_ontop' => true,
@@ -476,13 +611,23 @@ class Receivify
         $body = self::pick($params, [
             'asset', 'chain', 'amount_fiat', 'currency', 'amount',
             'amount_sats', 'amount_btc', 'reference', 'callback_url', 'metadata',
-            'add_fee_ontop',
+            'add_fee_ontop', 'customer_email', 'notify', 'return_url', 'cancel_url', 'return_redirect_seconds',
         ]);
+
+        if (isset($body['notify']) && !is_bool($body['notify'])) {
+            throw new ReceivifyException('Receivify createInvoice: `notify` must be a bool.');
+        }
 
         // The API accepts ONLY a real JSON boolean here (a string is 400 bad_request),
         // and omitting it is not the same as false: omitted defers to the account default.
         if (isset($body['add_fee_ontop']) && !is_bool($body['add_fee_ontop'])) {
             throw new ReceivifyException('Receivify createInvoice: `add_fee_ontop` must be a bool.');
+        }
+
+        // A whole number of seconds, sent as a JSON integer and clamped to 0-30
+        // (the API refuses anything else with 400 bad_request).
+        if (array_key_exists('return_redirect_seconds', $body)) {
+            $body['return_redirect_seconds'] = self::redirectSeconds($body['return_redirect_seconds']);
         }
 
         if (isset($body['currency'])) {
@@ -502,6 +647,23 @@ class Receivify
             'idempotency_key' => $idempotencyKey,
         ]);
         return $this->decodeObject($res);
+    }
+
+    /**
+     * `return_redirect_seconds` as an int in 0-30. Accepts an int or a string of
+     * digits; anything else (a float, "3s", an array, null) is a caller error.
+     *
+     * @param mixed $value
+     */
+    public static function redirectSeconds($value): int
+    {
+        if (is_string($value) && preg_match('/^\d{1,6}$/', trim($value))) {
+            $value = (int) trim($value);
+        }
+        if (!is_int($value)) {
+            throw new ReceivifyException('Receivify createInvoice: `return_redirect_seconds` must be a whole number from 0 to 30.');
+        }
+        return max(0, min(30, $value));
     }
 
     /**
@@ -588,7 +750,7 @@ class Receivify
      *
      * Deterministic: the identity is `(merchant, asset, destination, callback)`,
      * so repeating the call returns the same address (200) instead of burning a
-     * second HD index (201). Single-session BTCPay tickers (ltc, doge, bch, xmr,
+     * second HD index (201). Single-session tickers (ltc, doge, bch, xmr,
      * zec) are never deduped and always mint a fresh, expiring address.
      *
      * @param array $params ticker (aliases coin/currency/asset), destination
@@ -756,6 +918,102 @@ class Receivify
     {
         $res = $this->send('GET', '/api/v1/assets', ['auth' => false]);
         return ReceivifyList::fromResponse($this->decodeObject($res));
+    }
+
+    /**
+     * The same list, authenticated, so each asset also carries this account's
+     * `payout_ready` (true = a payout address is active for it; invoice create
+     * refuses the others with 409 `payout_address_missing`).
+     */
+    public function listAccountAssets(): ReceivifyList
+    {
+        $res = $this->send('GET', '/api/v1/assets');
+        return ReceivifyList::fromResponse($this->decodeObject($res));
+    }
+
+    /**
+     * Payout addresses per network, read-only: `{ data: [{ network, assets,
+     * status: set|missing|pending_change, address_masked, pending_activates_at }],
+     * dashboard_url }`. Payout addresses can only be CHANGED in the Receivify
+     * dashboard, never with an API key: a key lives on a store server and must
+     * not be able to redirect funds.
+     */
+    public function getPayoutStatus(): array
+    {
+        return $this->decodeObject($this->send('GET', '/api/v1/payout-status'));
+    }
+
+    /* ----------------------------------------------------------- payment links */
+
+    /**
+     * Create a payment link (`POST /api/v1/payment-links`). Price it in fiat
+     * (`amount_fiat` + `currency`), in BTC (`amount_btc`), in a fixed coin
+     * amount (`amount_crypto` + `asset`/`chain`), or omit the amount for an
+     * open-amount link. Pass `idempotency_key` in `$opts` to make a retry safe.
+     *
+     * @param array $params title, amount_fiat, currency, amount_btc, amount_crypto, asset, chain, pairs, pricing, callback_url
+     */
+    public function createPaymentLink(array $params = [], array $opts = []): array
+    {
+        $idempotencyKey = self::takeIdempotencyKey($params, $opts);
+        $body = self::pick($params, [
+            'title', 'amount_fiat', 'currency', 'amount_btc', 'amount_crypto',
+            'asset', 'chain', 'pairs', 'pricing', 'callback_url',
+        ]);
+        $res = $this->send('POST', '/api/v1/payment-links', [
+            'json' => $body === [] ? new stdClass() : $body,
+            'idempotency_key' => $idempotencyKey,
+        ]);
+        return $this->decodeObject($res);
+    }
+
+    /** One payment link by id (`GET /api/v1/payment-links/{id}`). */
+    public function getPaymentLink(string $id): array
+    {
+        return $this->decodeObject($this->send('GET', '/api/v1/payment-links/' . rawurlencode($id)));
+    }
+
+    /**
+     * One page of payment links, newest first.
+     *
+     * @param array $params limit, cursor, active (a real boolean)
+     */
+    public function listPaymentLinks(array $params = []): ReceivifyList
+    {
+        $query = self::pick($params, ['limit', 'cursor', 'active']);
+        if (array_key_exists('active', $query)) {
+            $query['active'] = $query['active'] ? 'true' : 'false';
+        }
+        $res = $this->send('GET', '/api/v1/payment-links', ['query' => $query]);
+        return ReceivifyList::fromResponse($this->decodeObject($res));
+    }
+
+    /**
+     * Every payment link, following `next_cursor` until `has_more` is false.
+     *
+     * @return Generator<int,array>
+     */
+    public function autoPagingPaymentLinks(array $params = []): Generator
+    {
+        return $this->autoPage([$this, 'listPaymentLinks'], $params);
+    }
+
+    /** Deactivate a payment link (`DELETE /api/v1/payment-links/{id}`). Its existing invoices are unaffected. */
+    public function deactivatePaymentLink(string $id): array
+    {
+        $res = $this->send('DELETE', '/api/v1/payment-links/' . rawurlencode($id), ['retryable' => false]);
+        return $this->decodeObject($res);
+    }
+
+    /* --------------------------------------------------------------- account */
+
+    /**
+     * What the account has unlocked plus live account health
+     * (`GET /api/v1/account`). Cached by the server for about a minute per key.
+     */
+    public function getAccount(): array
+    {
+        return $this->decodeObject($this->send('GET', '/api/v1/account'));
     }
 
     /* -------------------------------------------------------------- webhooks */
@@ -962,9 +1220,101 @@ class Receivify
      * @param string $platform   short shop code, e.g. `wc`, `m2`, `ps`, `oc`
      * @param string $storeToken from {@see newStoreToken()}, persisted per install
      */
-    public static function orderReference(string $platform, string $storeToken, string $orderId): string
+    public static function orderReference(string $platform, string $storeToken, string $orderId, int $attempt = 1): string
     {
-        return $platform . '-' . $storeToken . '-' . $orderId;
+        $ref = $platform . '-' . $storeToken . '-' . $orderId;
+        // Attempt 1 keeps the original form, so orders already in flight still match.
+        return $attempt > 1 ? $ref . '-a' . $attempt : $ref;
+    }
+
+    /**
+     * Split a Receivify ticker (`usdt_tron`, `usdc_base`, `eth_arbitrum`, `btc`)
+     * into the `asset` + `chain` pair POST /api/v1/invoices takes. A bare symbol
+     * has no chain (the server uses its home chain: ethereum for USDT/USDC/ETH).
+     *
+     * @return array{asset:string,chain:?string}
+     */
+    public static function tickerToAssetChain(string $ticker): array
+    {
+        $ticker = strtolower(trim($ticker));
+        $chains = ['ethereum', 'polygon', 'bsc', 'base', 'arbitrum', 'optimism', 'avalanche', 'linea', 'berachain', 'solana', 'tron'];
+        $i = strrpos($ticker, '_');
+        if ($i !== false && $i > 0 && in_array(substr($ticker, $i + 1), $chains, true)) {
+            return ['asset' => substr($ticker, 0, $i), 'chain' => substr($ticker, $i + 1)];
+        }
+        return ['asset' => $ticker, 'chain' => null];
+    }
+
+    /**
+     * Is this invoice still payable, or already being paid? `pending` past its
+     * `expires_at` is dead even before the server's worker flips it;
+     * `confirming` / `partial` stay live (money is on its way).
+     */
+    public static function invoiceIsLive(array $invoice): bool
+    {
+        $status = isset($invoice['status']) ? (string) $invoice['status'] : '';
+        if (!in_array($status, ['pending', 'confirming', 'partial'], true)) {
+            return false;
+        }
+        if ($status !== 'pending' || empty($invoice['expires_at'])) {
+            return true;
+        }
+        $exp = strtotime((string) $invoice['expires_at']);
+        return $exp === false || $exp > time();
+    }
+
+    /**
+     * Create (or reuse) the invoice for a shop order, retry-safe.
+     *
+     * WHY. `reference` and `Idempotency-Key` both de-duplicate, and a repeat
+     * returns the ORIGINAL invoice even after it expired. That makes a
+     * double-click safe, but a customer retrying an order whose invoice expired
+     * got the dead invoice back (or a 409 when the coin had changed).
+     *
+     * HOW. Walk the order's attempts: attempt n uses reference
+     * `<platform>-<token>-<order>[-a<n>]` and an Idempotency-Key of that
+     * reference plus a hash of the terms. If the server hands back an invoice
+     * that is still live, that is the one (a double-click lands here). If it is
+     * dead, or the reference is taken with other terms (409), try the next
+     * attempt. Stateless: no attempt counter has to be stored by the shop.
+     *
+     * @param array $params createInvoice params WITHOUT reference (it is set here)
+     * @return array the invoice, with `_attempt` added
+     */
+    public function createOrderInvoice(array $params, string $platform, string $storeToken, string $orderId, int $maxAttempts = 10): array
+    {
+        $terms = implode('|', [
+            isset($params['amount_fiat']) ? (string) $params['amount_fiat'] : '',
+            isset($params['currency']) ? (string) $params['currency'] : '',
+            isset($params['asset']) ? (string) $params['asset'] : '',
+            isset($params['chain']) ? (string) $params['chain'] : '',
+        ]);
+        $last = null;
+        for ($attempt = 1; $attempt <= $maxAttempts; $attempt++) {
+            $reference = self::orderReference($platform, $storeToken, $orderId, $attempt);
+            $p = $params;
+            $p['reference'] = $reference;
+            $p['metadata'] = (isset($p['metadata']) && is_array($p['metadata']) ? $p['metadata'] : []) + ['attempt' => $attempt];
+            try {
+                $invoice = $this->createInvoice($p, [
+                    'idempotency_key' => $reference . ':' . substr(hash('sha256', $terms), 0, 16),
+                ]);
+            } catch (ReceivifyApiError $e) {
+                if ($e->getErrorCode() === 'already_exists') {
+                    $last = $e;
+                    continue;   // this attempt's reference belongs to other terms
+                }
+                throw $e;
+            }
+            if (self::invoiceIsLive($invoice)) {
+                $invoice['_attempt'] = $attempt;
+                return $invoice;
+            }
+            // Dead (expired / cancelled / failed / paid-out): the next attempt mints a fresh one.
+        }
+        throw $last ?: new ReceivifyException(
+            'Receivify createOrderInvoice: no payable invoice after ' . $maxAttempts . ' attempts for order ' . $orderId . '.'
+        );
     }
 
     /**
@@ -990,7 +1340,8 @@ class Receivify
             if ($m[1] !== $platform || $storeToken === '' || !hash_equals($storeToken, $m[2])) {
                 return null;   // another shop's (or another platform's) invoice
             }
-            return $m[3];
+            // A retry attempt carries "-a<n>" (see orderReference); strip it.
+            return preg_replace('/-a\d+$/', '', $m[3]);
         }
         return $acceptLegacy ? $reference : null;
     }
@@ -1111,6 +1462,525 @@ class Receivify
             $out = '0';
         }
         return ($negative && $out !== '0' ? '-' : '') . $out;
+    }
+
+    /* ------------------------------------------------ order payment details */
+
+    /** Version of the array orderPayment() returns (stored on orders). */
+    const PAYMENT_DETAILS_VERSION = 1;
+
+    /** Statuses after which a payment is final: never walked back by a late event. */
+    const PAID_STATUSES = ['paid', 'swept'];
+
+    /** Display names for chain ids and single-network coins. */
+    const NETWORK_NAMES = [
+        'ethereum' => 'Ethereum', 'base' => 'Base', 'bsc' => 'BNB Chain', 'polygon' => 'Polygon',
+        'arbitrum' => 'Arbitrum', 'optimism' => 'Optimism', 'avalanche' => 'Avalanche', 'linea' => 'Linea',
+        'berachain' => 'Berachain', 'solana' => 'Solana', 'tron' => 'Tron',
+        'sepolia' => 'Sepolia testnet', 'base-sepolia' => 'Base Sepolia testnet', 'polygon-amoy' => 'Polygon Amoy testnet',
+        'bsc-testnet' => 'BNB Chain testnet', 'arbitrum-sepolia' => 'Arbitrum Sepolia testnet',
+        'optimism-sepolia' => 'Optimism Sepolia testnet', 'avalanche-fuji' => 'Avalanche Fuji testnet',
+        'linea-sepolia' => 'Linea Sepolia testnet', 'berachain-bepolia' => 'Berachain Bepolia testnet',
+        'btc' => 'Bitcoin', 'ltc' => 'Litecoin', 'doge' => 'Dogecoin', 'bch' => 'Bitcoin Cash',
+        'zec' => 'Zcash', 'xmr' => 'Monero',
+    ];
+
+    /**
+     * What a store keeps on its order about the Receivify payment, from any
+     * invoice payload — a webhook's `data`, `getPublicInvoice()` or
+     * `getInvoice()` — merged with what it kept before ($previous), so a later
+     * event only ever adds to it:
+     *
+     *   invoice_id, status, asset, symbol, chain, network, decimals
+     *   fiat_amount + fiat_currency   the order total LOCKED at invoice creation (never today's rate)
+     *   fiat_received                 what arrived, at that same locked rate
+     *   crypto_expected / crypto_received / amount_expected / amount_received
+     *   payments[]                    txid, explorer_url (http/https only), confirmations, amount, amount_decimal, seen_at
+     *   confirmations_required, paid_at
+     *   balance                       none | under | exact | over, with difference (+ fiat_difference)
+     *
+     * Rules: a payment's txids accumulate (top-ups and partial payments), its
+     * confirmations only grow, a paid invoice never reads unpaid again after an
+     * out-of-order event, and a different invoice (a new payment attempt)
+     * replaces the old one only when it has money or the old one had none.
+     * Every string is plain data — escape it when you print it.
+     */
+    public static function orderPayment(array $invoice, ?array $previous = null): array
+    {
+        $prev = (is_array($previous) && isset($previous['v'])) ? $previous : null;
+        $str = function ($key) use ($invoice) {
+            return isset($invoice[$key]) && is_scalar($invoice[$key]) ? trim((string) $invoice[$key]) : '';
+        };
+        $id = $str('id');
+        if ($prev !== null && $id !== '' && isset($prev['invoice_id']) && $prev['invoice_id'] !== '' && $prev['invoice_id'] !== $id) {
+            // Another attempt. Keep the old one unless the new one carries money
+            // or the old one never did.
+            $newHasMoney = self::digitsCompare(self::digitsOnly($str('amount_received')), '0') > 0
+                || (isset($invoice['payments']) && is_array($invoice['payments']) && count($invoice['payments']) > 0);
+            $oldHasMoney = self::digitsCompare(isset($prev['amount_received']) ? (string) $prev['amount_received'] : '0', '0') > 0;
+            if (!$newHasMoney && $oldHasMoney) {
+                return $prev;
+            }
+            $prev = null;
+        }
+        $old = function ($key, $default = '') use ($prev) {
+            return ($prev !== null && isset($prev[$key])) ? $prev[$key] : $default;
+        };
+        $pick = function ($value, $key) use ($old) {
+            return $value !== '' ? $value : (string) $old($key, '');
+        };
+
+        $asset = strtolower($pick($str('asset'), 'asset'));
+        $chain = array_key_exists('chain', $invoice) ? strtolower($str('chain')) : (string) $old('chain', '');
+        $decimals = isset($invoice['decimals']) && is_numeric($invoice['decimals']) ? (int) $invoice['decimals']
+            : ($prev !== null && isset($prev['decimals']) && is_int($prev['decimals']) ? $prev['decimals'] : null);
+
+        // Status: an out-of-order "confirming" never un-pays a paid invoice.
+        $status = strtolower($str('status'));
+        $prevStatus = (string) $old('status', '');
+        if ($status === '' || (in_array($prevStatus, self::PAID_STATUSES, true) && !in_array($status, self::PAID_STATUSES, true))) {
+            $status = $prevStatus;
+        }
+
+        $expected = self::digitsOnly($str('amount_expected'));
+        $expected = $expected !== '' ? $expected : (string) $old('amount_expected', '');
+        $received = self::digitsOnly($str('amount_received'));
+        $prevReceived = (string) $old('amount_received', '');
+        // A late event never shrinks what arrived (nor its fiat value below).
+        $staleReceived = $prevReceived !== '' && ($received === '' || self::digitsCompare($prevReceived, $received) > 0);
+        if ($staleReceived) {
+            $received = $prevReceived;
+        }
+
+        // The LOCKED fiat: the order's own price first, else fiat_value at the locked rate.
+        $fv = isset($invoice['fiat_value']) && is_array($invoice['fiat_value']) ? $invoice['fiat_value'] : [];
+        $fvStr = function ($key) use ($fv) {
+            return isset($fv[$key]) && is_scalar($fv[$key]) ? trim((string) $fv[$key]) : '';
+        };
+        $fiatAmount = self::decimalOnly($str('amount_fiat'));
+        $fiatAmount = $fiatAmount !== '' ? $fiatAmount : self::decimalOnly($fvStr('expected'));
+        $fiatCurrency = strtoupper($str('fiat_currency') !== '' ? $str('fiat_currency') : $fvStr('currency'));
+        if ($fiatAmount === '' || preg_match('/^[A-Z]{3}$/', $fiatCurrency) !== 1) {
+            $fiatAmount = (string) $old('fiat_amount', '');
+            $fiatCurrency = (string) $old('fiat_currency', '');
+        }
+        $fiatReceived = $staleReceived ? '' : self::decimalOnly($fvStr('received'));
+        $fiatReceived = $fiatReceived !== '' ? $fiatReceived : (string) $old('fiat_received', '');
+        $basis = $fvStr('basis') !== '' ? $fvStr('basis') : (string) $old('fiat_basis', '');
+
+        $required = array_key_exists('confirmations_required', $invoice)
+            ? (is_numeric($invoice['confirmations_required']) ? (int) $invoice['confirmations_required'] : null)
+            : $old('confirmations_required', null);
+
+        // Payments: union by txid, oldest first; confirmations only grow.
+        $byTxid = [];
+        foreach (array_merge((array) $old('payments', []), isset($invoice['payments']) && is_array($invoice['payments']) ? $invoice['payments'] : []) as $p) {
+            if (!is_array($p) || !isset($p['txid']) || !is_string($p['txid'])) {
+                continue;
+            }
+            $txid = trim($p['txid']);
+            if (preg_match('/^(0x)?[0-9A-Za-z]{16,128}$/', $txid) !== 1) {
+                continue;
+            }
+            $url = self::safeExplorerUrl(isset($p['explorer_url']) ? $p['explorer_url'] : '');
+            $conf = isset($p['confirmations']) && is_numeric($p['confirmations']) ? max(0, (int) $p['confirmations']) : null;
+            $amount = isset($p['amount']) && is_scalar($p['amount']) ? self::digitsOnly((string) $p['amount']) : '';
+            $seen = isset($p['seen_at']) && is_string($p['seen_at']) && strtotime($p['seen_at']) !== false ? $p['seen_at'] : '';
+            if (!isset($byTxid[$txid])) {
+                $byTxid[$txid] = ['txid' => $txid, 'explorer_url' => $url, 'confirmations' => $conf, 'amount' => $amount, 'seen_at' => $seen];
+                continue;
+            }
+            $cur = &$byTxid[$txid];
+            if ($url !== '') {
+                $cur['explorer_url'] = $url;
+            }
+            if ($conf !== null && ($cur['confirmations'] === null || $conf > $cur['confirmations'])) {
+                $cur['confirmations'] = $conf;
+            }
+            if ($amount !== '') {
+                $cur['amount'] = $amount;
+            }
+            if ($cur['seen_at'] === '' && $seen !== '') {
+                $cur['seen_at'] = $seen;
+            }
+            unset($cur);
+        }
+        $payments = [];
+        foreach (array_slice(array_values($byTxid), 0, 20) as $p) {
+            $p['amount_decimal'] = ($p['amount'] !== '' && $decimals !== null) ? self::trimDecimal(self::fromBaseUnits($p['amount'], $decimals)) : '';
+            $payments[] = $p;
+        }
+
+        $paidAt = $str('paid_at');
+        $paidAt = (string) $old('paid_at', '') !== '' ? (string) $old('paid_at', '') : ($paidAt !== '' && strtotime($paidAt) !== false ? $paidAt : '');
+
+        $out = [
+            'v' => self::PAYMENT_DETAILS_VERSION,
+            'invoice_id' => $id !== '' ? $id : (string) $old('invoice_id', ''),
+            'status' => $status,
+            'asset' => $asset,
+            'symbol' => strtoupper($asset),
+            'chain' => $chain,
+            'network' => self::networkName($chain, $asset),
+            'decimals' => $decimals,
+            'amount_expected' => $expected,
+            'amount_received' => $received,
+            'crypto_expected' => ($expected !== '' && $decimals !== null) ? self::trimDecimal(self::fromBaseUnits($expected, $decimals)) : self::decimalOnly($str('amount_decimal')),
+            'crypto_received' => ($received !== '' && $decimals !== null) ? self::trimDecimal(self::fromBaseUnits($received, $decimals)) : '',
+            'fiat_amount' => $fiatAmount,
+            'fiat_currency' => $fiatAmount !== '' ? $fiatCurrency : '',
+            'fiat_received' => $fiatReceived,
+            'fiat_basis' => $basis,
+            'payments' => $payments,
+            'confirmations_required' => $required,
+            'paid_at' => $paidAt,
+            'balance' => 'none',
+            'difference' => '',
+            'fiat_difference' => '',
+            'updated_at' => time(),
+        ];
+        if ($out['crypto_expected'] === '' && $prev !== null) {
+            $out['crypto_expected'] = (string) $old('crypto_expected', '');
+        }
+
+        // Under / over: compared in exact base units, never floats.
+        if ($received !== '' && $expected !== '' && self::digitsCompare($received, '0') > 0) {
+            $cmp = self::digitsCompare($received, $expected);
+            $out['balance'] = $cmp < 0 ? 'under' : ($cmp > 0 ? 'over' : 'exact');
+            if ($cmp !== 0 && $decimals !== null) {
+                $diff = $cmp < 0 ? self::digitsSubtract($expected, $received) : self::digitsSubtract($received, $expected);
+                $out['difference'] = self::trimDecimal(self::fromBaseUnits($diff, $decimals));
+                if ($fiatAmount !== '' && $fiatReceived !== '') {
+                    $out['fiat_difference'] = $cmp < 0 ? self::decimalSubtract($fiatAmount, $fiatReceived) : self::decimalSubtract($fiatReceived, $fiatAmount);
+                }
+            }
+        }
+        return $out;
+    }
+
+    /** True when $after differs from $before in anything but its timestamp. */
+    public static function orderPaymentChanged(?array $before, array $after): bool
+    {
+        if (!is_array($before)) {
+            return true;
+        }
+        unset($before['updated_at'], $after['updated_at']);
+        return $before != $after;
+    }
+
+    /** The payments in $after whose txid is not in $before (new transactions to note once). */
+    public static function newPayments(?array $before, array $after): array
+    {
+        $known = [];
+        if (is_array($before) && isset($before['payments']) && is_array($before['payments'])) {
+            foreach ($before['payments'] as $p) {
+                if (isset($p['txid'])) {
+                    $known[(string) $p['txid']] = true;
+                }
+            }
+        }
+        $out = [];
+        foreach (isset($after['payments']) && is_array($after['payments']) ? $after['payments'] : [] as $p) {
+            if (isset($p['txid']) && !isset($known[(string) $p['txid']])) {
+                $out[] = $p;
+            }
+        }
+        return $out;
+    }
+
+    /** An explorer link only if it is plain http(s) with no spaces or quotes; else ''. */
+    public static function safeExplorerUrl($url): string
+    {
+        if (!is_string($url)) {
+            return '';
+        }
+        $url = trim($url);
+        if (strlen($url) > 500 || preg_match('#^https?://[^\s"\'<>\\\\]+$#i', $url) !== 1) {
+            return '';
+        }
+        return $url;
+    }
+
+    /** `0x1234abcd…89ef01`: long enough to recognise, short enough for a table cell. */
+    public static function shortTxid(string $txid): string
+    {
+        return strlen($txid) > 20 ? substr($txid, 0, 10) . "\u{2026}" . substr($txid, -8) : $txid;
+    }
+
+    /** "Base", "BNB Chain", "Bitcoin"; the chain wins, the coin names a single-network coin. */
+    public static function networkName(string $chain, string $asset = ''): string
+    {
+        $key = strtolower(trim($chain));
+        if ($key === '') {
+            $key = strtolower(trim($asset));
+        }
+        if ($key === '') {
+            return '';
+        }
+        return isset(self::NETWORK_NAMES[$key]) ? self::NETWORK_NAMES[$key] : ucfirst($key);
+    }
+
+    /** "12.50000000" -> "12.5", "3.000" -> "3". Never touches a float. */
+    public static function trimDecimal(string $value): string
+    {
+        if (strpos($value, '.') === false) {
+            return $value;
+        }
+        $value = rtrim(rtrim($value, '0'), '.');
+        return $value === '' || $value === '-' ? '0' : $value;
+    }
+
+    /** "25.123 USDC" for a payment, or the invoice amount when none is given; '' when unknown. */
+    public static function paymentAmountText(array $details, ?array $payment = null): string
+    {
+        $amount = $payment !== null ? (isset($payment['amount_decimal']) ? (string) $payment['amount_decimal'] : '')
+            : (isset($details['crypto_expected']) ? (string) $details['crypto_expected'] : '');
+        $symbol = isset($details['symbol']) ? (string) $details['symbol'] : '';
+        return $amount === '' ? '' : trim($amount . ' ' . $symbol);
+    }
+
+    /**
+     * The order's "Receivify payment" panel as escaped HTML (htmlspecialchars,
+     * http(s)-only links). For platforms without their own escaping layer, or
+     * to wrap in one. $labels overrides the English defaults (pass translated
+     * strings); $opts: heading_tag (h2|h3|h4|strong), format_fiat(callable
+     * amount, currency), format_date(callable iso), class (extra CSS class).
+     */
+    public static function paymentPanelHtml(array $details, array $labels = [], array $opts = []): string
+    {
+        if (empty($details['invoice_id']) && empty($details['payments'])) {
+            return '';
+        }
+        $l = array_merge(self::paymentLabels(), $labels);
+        $e = function ($value) {
+            return htmlspecialchars((string) $value, ENT_QUOTES, 'UTF-8');
+        };
+        $fiat = isset($opts['format_fiat']) && is_callable($opts['format_fiat']) ? $opts['format_fiat'] : function ($amount, $currency) {
+            return $amount . ' ' . $currency;
+        };
+        $date = isset($opts['format_date']) && is_callable($opts['format_date']) ? $opts['format_date'] : function ($iso) {
+            $ts = strtotime((string) $iso);
+            return $ts === false ? (string) $iso : gmdate('Y-m-d H:i', $ts) . ' UTC';
+        };
+        $tag = isset($opts['heading_tag']) && in_array($opts['heading_tag'], ['h2', 'h3', 'h4', 'strong'], true) ? $opts['heading_tag'] : 'h3';
+        $class = isset($opts['class']) && preg_match('/^[A-Za-z0-9 _-]{1,80}$/', (string) $opts['class']) === 1 ? ' ' . $opts['class'] : '';
+        $rows = self::paymentRows($details, $l, $fiat, $date);
+
+        $html = '<div class="receivify-payment-panel' . $e($class) . '">';
+        $html .= '<' . $tag . ' class="receivify-payment-title">' . $e($l['title']) . '</' . $tag . '>';
+        $html .= '<table class="receivify-payment-table"><tbody>';
+        foreach ($rows as $row) {
+            $html .= '<tr><th scope="row">' . $e($row[0]) . '</th><td>' . $e($row[1]) . '</td></tr>';
+        }
+        $html .= '<tr><th scope="row">' . $e($l['transactions']) . '</th><td>';
+        $html .= self::paymentTxListHtml($details, $l, $e);
+        $html .= '</td></tr></tbody></table>';
+        $note = self::paymentBalanceText($details, $l, $fiat);
+        if ($note !== '') {
+            $html .= '<p class="receivify-payment-balance receivify-payment-' . $e($details['balance']) . '">' . $e($note) . '</p>';
+        }
+        return $html . '</div>';
+    }
+
+    /**
+     * The panel's label => value rows as PLAIN text (escape when printing), for
+     * a platform that renders its own table (Magento, PDFs, emails).
+     *
+     * @return array<int,array{0:string,1:string}>
+     */
+    public static function paymentRows(array $details, array $labels = [], ?callable $formatFiat = null, ?callable $formatDate = null): array
+    {
+        $l = array_merge(self::paymentLabels(), $labels);
+        $fiat = $formatFiat ?: function ($amount, $currency) {
+            return $amount . ' ' . $currency;
+        };
+        $date = $formatDate ?: function ($iso) {
+            $ts = strtotime((string) $iso);
+            return $ts === false ? (string) $iso : gmdate('Y-m-d H:i', $ts) . ' UTC';
+        };
+        $rows = [];
+        if (!empty($details['fiat_amount']) && !empty($details['fiat_currency'])) {
+            $rows[] = [$l['fiat'], (string) $fiat($details['fiat_amount'], $details['fiat_currency'])];
+        }
+        $amount = self::paymentAmountText($details);
+        if ($amount !== '') {
+            $network = isset($details['network']) ? (string) $details['network'] : '';
+            $rows[] = [$l['crypto'], $network !== '' ? sprintf($l['on_network'], $amount, $network) : $amount];
+        }
+        if (!empty($details['crypto_received']) && self::digitsCompare(isset($details['amount_received']) ? (string) $details['amount_received'] : '0', '0') > 0) {
+            $text = trim($details['crypto_received'] . ' ' . (isset($details['symbol']) ? $details['symbol'] : ''));
+            if (!empty($details['fiat_received']) && !empty($details['fiat_currency'])) {
+                $text .= ' (' . $fiat($details['fiat_received'], $details['fiat_currency']) . ')';
+            }
+            $rows[] = [$l['received'], $text];
+        }
+        $status = isset($details['status']) ? (string) $details['status'] : '';
+        if ($status !== '') {
+            $rows[] = [$l['status'], isset($l['status_' . $status]) ? $l['status_' . $status] : ucfirst($status)];
+        }
+        if (!empty($details['paid_at'])) {
+            $rows[] = [$l['paid_at'], (string) $date($details['paid_at'])];
+        }
+        return $rows;
+    }
+
+    /** "3 of 6 confirmations", "Confirmed", or '' for one payment. */
+    public static function paymentConfirmationsText(array $details, array $payment, array $labels = []): string
+    {
+        $l = array_merge(self::paymentLabels(), $labels);
+        $required = isset($details['confirmations_required']) && is_int($details['confirmations_required']) ? $details['confirmations_required'] : null;
+        $conf = isset($payment['confirmations']) && is_int($payment['confirmations']) ? $payment['confirmations'] : null;
+        $paid = in_array(isset($details['status']) ? $details['status'] : '', self::PAID_STATUSES, true);
+        if ($conf !== null && $required !== null && $required > 0) {
+            return $conf >= $required ? $l['confirmed'] : sprintf($l['confirmations'], $conf, $required);
+        }
+        return $paid ? $l['confirmed'] : '';
+    }
+
+    /** "Underpaid: 0.5 USDC short (0.50 USD)" / "Overpaid: …" / ''. */
+    public static function paymentBalanceText(array $details, array $labels = [], ?callable $formatFiat = null): string
+    {
+        $l = array_merge(self::paymentLabels(), $labels);
+        $balance = isset($details['balance']) ? $details['balance'] : 'none';
+        if (($balance !== 'under' && $balance !== 'over') || empty($details['difference'])) {
+            return '';
+        }
+        $text = trim($details['difference'] . ' ' . (isset($details['symbol']) ? $details['symbol'] : ''));
+        if (!empty($details['fiat_difference']) && !empty($details['fiat_currency'])) {
+            $fiat = $formatFiat ?: function ($amount, $currency) {
+                return $amount . ' ' . $currency;
+            };
+            $text .= ' (' . $fiat($details['fiat_difference'], $details['fiat_currency']) . ')';
+        }
+        return sprintf($balance === 'under' ? $l['underpaid'] : $l['overpaid'], $text);
+    }
+
+    /** English defaults for the panel; every key can be overridden with a translation. */
+    public static function paymentLabels(): array
+    {
+        return [
+            'title' => 'Receivify payment',
+            'fiat' => 'Order total (locked)',
+            'crypto' => 'Crypto amount',
+            'on_network' => '%1$s on %2$s',
+            'received' => 'Received',
+            'status' => 'Status',
+            'paid_at' => 'Paid at',
+            'transactions' => 'Transactions',
+            'no_transactions' => 'No transaction seen yet.',
+            'copy' => 'Copy',
+            'copied' => 'Copied',
+            'view' => 'View on the block explorer',
+            'confirmations' => '%1$d of %2$d confirmations',
+            'confirmed' => 'Confirmed',
+            'underpaid' => 'Underpaid: %s short.',
+            'overpaid' => 'Overpaid: %s extra.',
+            'status_pending' => 'Awaiting payment',
+            'status_confirming' => 'Payment detected, confirming',
+            'status_partial' => 'Underpaid',
+            'status_paid' => 'Paid',
+            'status_swept' => 'Paid',
+            'status_expired' => 'Expired',
+            'status_cancelled' => 'Cancelled',
+            'status_failed' => 'Failed',
+        ];
+    }
+
+    /** The transaction list (escaped HTML) for paymentPanelHtml(). */
+    private static function paymentTxListHtml(array $details, array $l, callable $e): string
+    {
+        $payments = isset($details['payments']) && is_array($details['payments']) ? $details['payments'] : [];
+        if (!$payments) {
+            return '<span class="receivify-payment-none">' . $e($l['no_transactions']) . '</span>';
+        }
+        $html = '<ul class="receivify-payment-txs" style="list-style:none;margin:0;padding:0">';
+        foreach ($payments as $p) {
+            $txid = (string) $p['txid'];
+            $short = self::shortTxid($txid);
+            $url = self::safeExplorerUrl(isset($p['explorer_url']) ? $p['explorer_url'] : '');
+            $html .= '<li class="receivify-payment-tx">';
+            $html .= $url !== ''
+                ? '<a href="' . $e($url) . '" target="_blank" rel="noopener noreferrer" title="' . $e($l['view'] . ': ' . $txid) . '"><code>' . $e($short) . '</code></a>'
+                : '<code title="' . $e($txid) . '">' . $e($short) . '</code>';
+            // No quotes in the handler: the txid travels in a data attribute.
+            $html .= ' <button type="button" class="receivify-copy" data-copy="' . $e($txid) . '" data-done="' . $e($l['copied']) . '"'
+                . ' onclick="if(navigator.clipboard){navigator.clipboard.writeText(this.dataset.copy);this.textContent=this.dataset.done}">'
+                . $e($l['copy']) . '</button>';
+            $bits = [];
+            $amount = self::paymentAmountText($details, $p);
+            if ($amount !== '') {
+                $bits[] = $amount;
+            }
+            $conf = self::paymentConfirmationsText($details, $p, $l);
+            if ($conf !== '') {
+                $bits[] = $conf;
+            }
+            if ($bits) {
+                $html .= ' <span class="receivify-payment-meta">' . $e(implode(' · ', $bits)) . '</span>';
+            }
+            $html .= '</li>';
+        }
+        return $html . '</ul>';
+    }
+
+    /** Only ASCII digits (a base-unit amount), or ''. Leading zeros removed. */
+    private static function digitsOnly(string $value): string
+    {
+        $value = trim($value);
+        if (preg_match('/^[0-9]+$/', $value) !== 1) {
+            return '';
+        }
+        $value = ltrim($value, '0');
+        return $value === '' ? '0' : $value;
+    }
+
+    /** A non-negative decimal string ("25.00"), or ''. */
+    private static function decimalOnly(string $value): string
+    {
+        $value = trim($value);
+        return preg_match('/^[0-9]+(\.[0-9]+)?$/', $value) === 1 ? $value : '';
+    }
+
+    /** Compare two non-negative integer strings: -1, 0 or 1. */
+    private static function digitsCompare(string $a, string $b): int
+    {
+        $a = ltrim($a, '0');
+        $b = ltrim($b, '0');
+        if (strlen($a) !== strlen($b)) {
+            return strlen($a) < strlen($b) ? -1 : 1;
+        }
+        $c = strcmp($a, $b);
+        return $c < 0 ? -1 : ($c > 0 ? 1 : 0);
+    }
+
+    /** $a - $b for non-negative integer strings with $a >= $b. */
+    private static function digitsSubtract(string $a, string $b): string
+    {
+        $a = ltrim($a, '0');
+        $b = str_pad(ltrim($b, '0'), strlen($a), '0', STR_PAD_LEFT);
+        $out = '';
+        $borrow = 0;
+        for ($i = strlen($a) - 1; $i >= 0; $i--) {
+            $d = (int) $a[$i] - (int) $b[$i] - $borrow;
+            $borrow = $d < 0 ? 1 : 0;
+            $out = (string) ($d + ($borrow ? 10 : 0)) . $out;
+        }
+        $out = ltrim($out, '0');
+        return $out === '' ? '0' : $out;
+    }
+
+    /** $a - $b for non-negative decimal strings with $a >= $b, at the wider precision. */
+    private static function decimalSubtract(string $a, string $b): string
+    {
+        $fa = strpos($a, '.') !== false ? strlen($a) - strpos($a, '.') - 1 : 0;
+        $fb = strpos($b, '.') !== false ? strlen($b) - strpos($b, '.') - 1 : 0;
+        $dp = max($fa, $fb);
+        $ia = str_replace('.', '', $a) . str_repeat('0', $dp - $fa);
+        $ib = str_replace('.', '', $b) . str_repeat('0', $dp - $fb);
+        if (self::digitsCompare($ia, $ib) < 0) {
+            return '';
+        }
+        return $dp > 0 ? self::fromBaseUnits(self::digitsSubtract($ia, $ib), $dp) : self::digitsSubtract($ia, $ib);
     }
 
     /* ------------------------------------------------------------- internals */
@@ -1316,14 +2186,27 @@ class Receivify
             'not_enabled' => 'ReceivifyNotEnabledError',
             'no_target' => 'ReceivifyNoTargetError',
             'invalid_token' => 'ReceivifyInvalidTokenError',
+            // Newer codes share the closest existing class; getErrorCode() tells them apart.
+            'payout_address_mismatch' => 'ReceivifyBadDestinationError',
             'unauthorized' => 'ReceivifyUnauthorizedError',
             'bad_signature' => 'ReceivifyBadSignatureError',
+            'totp_required' => 'ReceivifyUnauthorizedError',
+            'totp_invalid' => 'ReceivifyInvalidCodeError',
+            'email_code_required' => 'ReceivifyUnauthorizedError',
+            'email_code_invalid' => 'ReceivifyInvalidCodeError',
+            'telegram_code_required' => 'ReceivifyUnauthorizedError',
+            'telegram_code_invalid' => 'ReceivifyInvalidCodeError',
+            'email_unverified' => 'ReceivifyApiError',
             'signup_disabled' => 'ReceivifySignupDisabledError',
+            'customer_emails_locked' => 'ReceivifyApiError',
+            'not_available' => 'ReceivifyApiError',
             'not_found' => 'ReceivifyNotFoundError',
             'already_exists' => 'ReceivifyAlreadyExistsError',
             'already_enabled' => 'ReceivifyAlreadyEnabledError',
             'not_allowed' => 'ReceivifyNotAllowedError',
+            'payout_address_missing' => 'ReceivifyNotAllowedError',
             'rate_limited' => 'ReceivifyRateLimitedError',
+            'totp_locked' => 'ReceivifyRateLimitedError',
             'internal' => 'ReceivifyInternalError',
             'upstream_error' => 'ReceivifyUpstreamError',
             'rate_unavailable' => 'ReceivifyRateUnavailableError',

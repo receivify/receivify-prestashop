@@ -1,4 +1,5 @@
 <?php
+
 /**
  * PrestaShop directory index guard — prevents directory listing.
  */

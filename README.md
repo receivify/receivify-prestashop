@@ -36,10 +36,16 @@ In your Receivify dashboard create an **API key** (Dashboard → API keys) and c
 
 ## Support
 
+- Website: https://receivify.io
 - Documentation: https://receivify.io/docs
+- Terms of service: https://receivify.io/terms
 - Integration guide: https://receivify.io/integrations/prestashop
 - Help: https://receivify.io/support
 - Issues with this plugin: [open an issue](https://github.com/receivify/receivify-prestashop/issues)
+
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md).
 
 ## Security
 
@@ -62,7 +68,8 @@ Targets **PrestaShop 1.7.x and 8.x**.
 
 ## How it works
 
-1. The customer picks **Pay with Bitcoin or crypto** at checkout. The `redirect`
+1. The customer picks **Pay with Bitcoin or crypto** at checkout and chooses a
+   coin and network from the accepted coins (see *Coins* below). The `redirect`
    front controller calls `validateOrder()` to create the order in a custom
    **Awaiting crypto payment** state, then creates a **fiat-priced** invoice
    (`POST /api/v1/invoices` with `amount_fiat` + the order currency) using the
@@ -86,25 +93,167 @@ All HTTP and HMAC work is the shared [PHP SDK](../php-sdk/README.md), vendored a
    `modules/receivifypayments/receivifypayments.php`.
    (Or zip that folder and upload it via Modules → Module Manager → Upload.)
 2. Modules → Module Manager → search **Receivify** → **Install**. This
-   registers the `paymentOptions` and `displayPaymentReturn` hooks, creates the
+   registers the `paymentOptions`, `displayPaymentReturn` and `actionFrontControllerSetMedia` (picker stylesheet) hooks, creates the
    `receivify_event` de-duplication table, and creates the **Awaiting crypto
    payment** order state.
-3. **Configure**:
-   - **Receivify API URL** — e.g. `https://receivify.io`
-   - **API key** — your `rcv_live_…` key (dashboard → API keys)
-   - **Webhook secret** — your `whsec_…` secret
-   - **Settlement coin** — must be enabled *and* settleable in Receivify admin → Assets
-   - **Payment method title** — what the customer sees
-4. Copy the **webhook URL** shown at the top of the configuration page into
+3. **Configure** — one form in tabs; the single **Save all settings** button
+   saves every tab, and switching tabs never loses what you typed. A refused
+   value keeps its previous value and the error names the tab (e.g.
+   "Checkout: …"); everything else is still saved.
+   - **Connection** — *Your Receivify account* (read-only, from
+     `GET /api/v1/account`, cached 5 minutes, **Refresh** link; plan and fee,
+     features, payouts, failing webhooks, 30-day activity, dashboard links;
+     hidden if the call fails), *Your webhook address*, **API key**
+     (`rcv_live_…`), **Webhook secret** (`whsec_…`), **Save and test
+     connection**, *Payout addresses* (accepted coins hidden at checkout for
+     lack of a payout address). Under *More options*: **Receivify address**
+     (API URL, default `https://receivify.io`), **Old webhook secret** and
+     **Remove the old webhook secret** (for a rotation). Blank key/secret
+     fields keep the saved values; they are never echoed back into the page.
+   - **Coins** — **How customers pick a coin** (*Customer picks*, default, or
+     *Always use one coin*), **Coins you accept** (default: BTC, LTC, ETH, USDT
+     on Tron, USDT on Ethereum, USDC on Base, SOL; grouped by category with
+     **All / None**, a search box and a "N of M selected" count), **The one
+     coin** (only with *Always use one coin*).
+   - **Checkout** — **Payment method name**, *Where customers pay* (always
+     Receivify's hosted page), **After the customer has paid** (back
+     automatically / button only), **Wait before going back** (0–30 seconds,
+     default 3).
+   - **Appearance** — **Coin list style** (*grid*, *list*, *dropdown*),
+     **Show logos next to coins**, **Show network icons**, **Sort coins into
+     groups** (off by default), **Highlight colour** (`#rrggbb`, emitted as
+     `--receivify-accent`); under *More options*, **Custom CSS** (printed with
+     the picker only; `<` is removed).
+   - **Order handling** — the order-status mapping (see below).
+   - **Advanced** — **Write a debug log** (off by default; Advanced Parameters
+     → Logs, never a key, secret or signature).
+   - **Save and test connection** saves, then calls `GET /api/v1/settings`
+     with the saved key (account email, display currency, fee), the public
+     `GET /api/v1/assets` (coins settleable now, and any ticked coin that is
+     not), and checks both webhook secrets look like `whsec_…`.
+4. Copy the **webhook address** shown in the Connection tab into
    Receivify as a webhook endpoint. It is also sent as the per-invoice
    `callback_url`, so payments work even before an account-level endpoint exists.
 5. Modules → Payment → Preferences: make sure the module is enabled for the
    currencies, countries and carriers you want.
 6. In your Receivify dashboard open **Webhooks → Send test** to confirm your store accepts the signed message, then place one small real order at the coin's minimum (a stablecoin on a cheap network costs a few cents in fees) and pay it from your own wallet.
 
+## Coins
+
+The checkout shows a radio-card picker under the payment option: each accepted
+coin with its official logo, a small network badge (USDT with a Tron or an
+Ethereum badge), its symbol and network. Real radios in a fieldset with a
+legend, so it works with the keyboard and screen readers, and the grid wraps to
+two columns on a phone. The checkout's own **Place order** button submits it.
+
+- **Bundled logos.** Every logo ships inside the module (`views/assets/coins/`,
+  `views/assets/chains/`), so the shop never loads an image from Receivify — no
+  third-party request at checkout, and it works offline.
+- **One generated list.** `lib/coins.php` (and `lib/coins.json`) is written by
+  the Receivify repo's `scripts/build-plugin-assets.mjs` from the platform's real
+  ticker list, filtered to the (asset, chain) pairs `POST /api/v1/invoices`
+  accepts. Do not edit it by hand; rebuild the module zip instead.
+- **Validated server-side.** The `redirect` controller re-checks the posted
+  `receivify_coin` against the coins you enabled (or uses the fixed coin) before
+  any order is created; anything else sends the customer back to choose again.
+- **Categories and search.** With *Group coins by category* on, the picker
+  shows a heading per category (popular coins first, never listed twice). A
+  search box appears whenever more than 8 coins are shown (grid and list
+  layouts); it filters by symbol, name, network and ticker
+  (`views/assets/receivify-picker.js`, loaded on the checkout page only).
+  *Compact dropdown* is a `<select>`, with `<optgroup>`s when grouped.
+- **Restyle** with CSS variables in your theme, e.g.
+  `.receivify-coins { --receivify-accent: #0a7cff; --receivify-radius: 4px; --receivify-coin-columns: 2; }`
+  (all variables are listed at the top of `views/assets/receivify-coins.css`).
+
+**Upgrading to 1.3.** `upgrade/upgrade-1.3.0.php` writes the new appearance
+defaults (grid, logos and badges on, no grouping) and leaves the status mapping
+unset, which means the 1.2 states below — the checkout and order flow are
+unchanged until you change a setting.
+
+**Upgrading from 1.1.** `upgrade/upgrade-1.2.0.php` runs automatically: your old
+*Settlement coin* becomes the *Fixed coin* with mode *One fixed coin*, so your
+checkout is unchanged until you switch to *Customer chooses*. The default coins
+are pre-ticked for when you do.
+
+## 1.4.3: Fee Guard
+
+If you switch on **Fee Guard** in your Receivify dashboard (Settings, off by default), a coin whose network fee is unusually high is left out of the coin picker for a while and comes back by itself. The plugin reads it from the same assets answer it already uses for payout readiness (`fee_guard.hidden`): no extra request. If every coin would be hidden the full list stays, a fixed coin is never filtered, and a coin that was on the page when a customer opened it can still be paid. An older Receivify server, or an answer older than 15 minutes, changes nothing.
+
+## 1.4.2: payment details on the order
+
+Every order paid with Receivify carries a **Receivify payment** panel:
+
+- **Order total (locked)** — the invoice's own fiat amount and currency, fixed
+  when the invoice was created. Never a live conversion.
+- **Crypto amount** — amount, symbol and network, e.g. *25.123 USDC on Base*,
+  and what was received (with its value at that same locked rate).
+- **Transactions** — every incoming payment (partial payments and top-ups add
+  more), shortened for display with a **Copy** button and a link to the block
+  explorer Receivify returns for that chain (`payments[].explorer_url`; only
+  `http`/`https` links are ever printed). Confirmations per transaction.
+- **Status**, **paid time**, and an honest **Underpaid: … short** /
+  **Overpaid: … extra** line when the amount does not match.
+
+The details are stored on the order from the signed webhook (which now carries
+`asset`, `chain`, `decimals`, the locked fiat and `payments[]`), so the order
+pages make no API call. Later webhooks refresh them (more confirmations, extra
+payments). Repeated webhooks change nothing and add no note: each new
+transaction gets exactly one order note, with its explorer link. A webhook from
+an older Receivify without `payments` costs one read of the public status
+endpoint instead.
+
+Where it appears: the admin order page (`displayAdminOrderMain` on
+PrestaShop 1.7.7+, `displayAdminOrder` on 1.7.0–1.7.6), the customer's
+**Order history → Details** page (`displayOrderDetail`) and the order
+confirmation page (`displayPaymentReturn`). Stored in the
+`receivify_payment` table (one row per order); the upgrade to 1.4.2 creates
+it and registers the hooks. Transaction notes are private order messages.
+Strings are translatable under *International → Translations → Installed
+modules → Receivify*.
+
+## 1.4.0: return delay and payout addresses
+
+- **After payment on the Receivify page** (module configuration → Checkout tab, "After the customer has paid"): *Return to my store
+  automatically* after a delay of 0–30 seconds (default 3, what the hosted page
+  always did), or *Show a Back to store button only*. Sent on invoice create as
+  `return_redirect_seconds` (0 for the button), validated as a whole number and
+  clamped to 0–30.
+- **Payout addresses.** Receivify refuses to invoice a coin whose network has
+  no active payout address (409 `payout_address_missing`). Coins without one are left out of the checkout picker and refused by the redirect controller (`offeredCoins()`); with none ready the payment option is not shown. The
+  readiness is read from the authenticated `GET /api/v1/assets`
+  (`payout_ready`) through `ReceivifyPayoutGate` in the bundled SDK: cached for
+  5 minutes; if Receivify is unreachable the last known state is kept for up to
+  an hour, then no coin is offered (fail safe). An invoice still refused with
+  `payout_address_missing` sends the customer back with "This coin isn't
+  available right now, please choose another" and re-reads the state.
+  Payout addresses can only be changed in the Receivify dashboard, never from
+  the store: the API key lives on the store server and must not be able to
+  redirect funds.
+- **On-site payment page designs** are a WooCommerce (and plain-php) feature:
+  this module always uses Receivify's hosted checkout, so it has no on-site
+  page to design.
+
+### Test
+1. Set *Wait before going back* to 10, pay a small order: the hosted paid screen counts
+   down 10 s and returns to the store. Choose *Back to store button only*: no
+   countdown, just the button. Type 45: it is saved as 30 (or refused).
+2. Remove the payout address of one accepted coin's network in the Receivify
+   dashboard: within 5 minutes that coin disappears from the checkout picker.
+   Remove them all: the payment method is hidden at checkout. Set them again:
+   it comes back within 5 minutes.
+
 ## Order-status mapping
 
-| Receivify event | Order state |
+Each event's state is configurable in the **Order handling** tab. The table
+shows the defaults (the 1.2 behaviour). *Payment received* only offers paid
+states; every other event only offers unpaid, unshipped states or *No status
+change (add a note only)*, so a mapping can never mark an order paid before the
+money is final. **A paid, shipped or delivered order is never moved by a
+webhook** — a late expiry, a replayed event or a `failed` after payment only
+adds a note (1.2 moved a paid order to `PS_OS_ERROR` on `invoice.failed`).
+
+| Receivify event | Default order state |
 |---|---|
 | *(order placed)* | **Awaiting crypto payment (Receivify)** — custom state created on install |
 | `invoice.confirming` | unchanged + private message (do **not** ship yet) |
@@ -117,6 +266,15 @@ All HTTP and HMAC work is the shared [PHP SDK](../php-sdk/README.md), vendored a
 State changes go through `OrderHistory::changeIdOrderState()` + `addWithemail()`,
 so PrestaShop's own stock, invoice and customer-email logic runs normally. A
 state change is skipped when the order is already in that state.
+
+## Server-side hook (1.6.0)
+
+Payment happens on Receivify's hosted page, so there is no on-site live status.
+After each verified webhook updates the order, the module runs
+`Hook::exec('actionReceivifyPaymentStatus', ['order' => Order, 'status' =>
+'paid|confirming|partial|expired|cancelled|failed', 'event' => 'invoice.paid',
+'data' => invoice])`. Register your module on `actionReceivifyPaymentStatus`
+and implement `hookActionReceivifyPaymentStatus($params)`.
 
 ## Webhook security
 
@@ -158,6 +316,15 @@ state change is skipped when the order is already in that state.
   list; drop a 32×32 PNG into the module folder if you want a branded icon.
 - The module ships no translation catalogues; strings are English via `$this->l()`.
 
+## Not ported from the WooCommerce plugin
+
+Kept out on purpose, to stay conventional for PrestaShop: text/background
+colours, border radius, font scale, light/dark theme, button label, on-site
+checkout (PrestaShop always redirects to the hosted page), stock timing,
+min/max totals (use PrestaShop's payment restrictions), sending a test webhook
+(use the Receivify dashboard), a webhook health readout, sandbox/testnet mode,
+settings export/import and coin full names in the picker.
+
 ## Not verified
 
 This module has **not** been installed or run against a live PrestaShop
@@ -169,7 +336,10 @@ the following have not been exercised:
 - the `HelperForm` configuration screen rendering and saving,
 - the `PaymentOption` appearing at checkout with your theme,
 - `validateOrder()` + the subsequent redirect in a real cart,
-- the exact `OrderHistory` transitions and the emails they trigger.
+- the exact `OrderHistory` transitions and the emails they trigger,
+- the 1.3 settings screens (grouped coin grid, colour picker, status mapping
+  selects, Test connection) — edited without PHP available and checked only by
+  `scripts/check-php-balance.mjs`.
 
 PrestaShop 1.6 is **not** supported (no `PaymentOption` API). Test on staging
 by sending a test webhook from the dashboard and taking one small real payment before going live.
