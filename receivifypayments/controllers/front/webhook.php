@@ -72,7 +72,7 @@ class ReceivifyPaymentsWebhookModuleFrontController extends ModuleFrontControlle
                 try {
                     // 1.4.2: what was paid (locked fiat, coin, txids) first, so each
                     // new transaction's note precedes the status note.
-                    $class = Receivify::classifyEvent($name);
+                    $class = Receivify::classifyEvent($name, $data);
                     if ($class !== 'test' && $class !== 'ignore') {
                         $this->module->recordPayment($order, $data);
                     }
@@ -103,7 +103,18 @@ class ReceivifyPaymentsWebhookModuleFrontController extends ModuleFrontControlle
     private function applyEvent(Order $order, $name, array $data)
     {
         $invoiceId = isset($data['id']) ? $data['id'] : '';
-        $class = Receivify::classifyEvent($name);
+        // A "paid" event only counts when data.status is paid/swept (defence in depth).
+        $class = Receivify::classifyEvent($name, $data);
+        if ($class === 'partial_forwarded') {
+            // invoice.partial_forwarded: a part payment was forwarded. The
+            // invoice is NOT paid — a private note only, the state stays.
+            $this->note($order, 'Receivify: a part payment was forwarded ('
+                . (isset($data['amount_received']) ? $data['amount_received'] : '?') . ' of '
+                . (isset($data['amount_expected']) ? $data['amount_expected'] : '?')
+                . ' base units). The order is NOT paid. Needs a human.');
+
+            return;
+        }
         $events = [
             'paid' => 'paid',
             'confirming' => 'confirming',
@@ -122,6 +133,25 @@ class ReceivifyPaymentsWebhookModuleFrontController extends ModuleFrontControlle
             return;
         }
         $event = $events[$class];
+        if ($event === 'paid') {
+            // 1.4.5: the invoice must cover the order as it is NOW. The total can
+            // change after an invoice was made, and the earlier link stays payable.
+            $currency = new Currency((int) $order->id_currency);
+            $problem = Receivify::paidProblem($data, $order->total_paid, (string) $currency->iso_code);
+            if ($problem !== '' && $this->module->canMoveOrder($order)) {
+                $review = (int) $this->module->mappedState('partial');
+                if ($review && $name === 'invoice.paid') {
+                    $this->setState($order, $review);
+                }
+                $this->note($order, 'Receivify: invoice ' . $invoiceId . ' was paid, but it does not cover this order ('
+                    . $problem . '). Do not ship. Needs manual review.');
+                Hook::exec('actionReceivifyPaymentStatus', [
+                    'order' => $order, 'status' => 'review', 'event' => $name, 'data' => $data,
+                ]);
+
+                return;
+            }
+        }
 
         switch ($event) {
             case 'paid':
@@ -159,7 +189,8 @@ class ReceivifyPaymentsWebhookModuleFrontController extends ModuleFrontControlle
 
         // Server-side hook (1.6.0): a module registered on
         // actionReceivifyPaymentStatus gets the order after it was updated.
-        // status: paid, confirming, partial, expired, cancelled, failed.
+        // status: paid, review (paid, but not enough for this order), confirming,
+        // partial, expired, cancelled, failed.
         Hook::exec('actionReceivifyPaymentStatus', [
             'order' => $order, 'status' => $event, 'event' => $name, 'data' => $data,
         ]);

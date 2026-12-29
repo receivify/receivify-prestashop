@@ -2,6 +2,11 @@
 
 All notable changes to Receivify for PrestaShop. Versions follow [semver](https://semver.org).
 
+## 1.4.5 (2026-12-26)
+
+- **Security: a paid invoice completes an order only when its price and currency cover the order's current total.** If the total went up after the invoice was made, the order is flagged for review instead.
+- A webhook counts as paid only when the invoice in it is itself paid; a forwarded part payment never completes an order (bundled PHP library).
+
 ## 1.4.4 (2026-12-03)
 
 - Fix: the payment method name on orders read `Bitcoin &amp; crypto` (HTML-escaped); it now shows "Receivify (Bitcoin & crypto)". Orders placed before keep the old text.

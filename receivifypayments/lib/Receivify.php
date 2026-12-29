@@ -418,6 +418,8 @@ class Receivify
     const EVENT_INVOICE_SWEPT = 'invoice.swept';
     const EVENT_INVOICE_EXPIRED = 'invoice.expired';
     const EVENT_INVOICE_PARTIAL_EXPIRED = 'invoice.partial_expired';
+    /** A part payment was forwarded; the invoice is NOT paid. */
+    const EVENT_INVOICE_PARTIAL_FORWARDED = 'invoice.partial_forwarded';
     const EVENT_INVOICE_CANCELLED = 'invoice.cancelled';
     const EVENT_INVOICE_FAILED = 'invoice.failed';
     const EVENT_SWEEP_SENT = 'sweep.sent';
@@ -1357,16 +1359,28 @@ class Receivify
      * expired           nothing arrived before the window closed
      * cancelled         the invoice was cancelled
      * failed            settlement failed — needs a human
+     * partial_forwarded a part payment was forwarded; the invoice is NOT paid —
+     *                   note it, never release the order
      * test              POST /api/v1/webhooks/test — acknowledge, change nothing
      * ignore            forward.* or an event name this SDK predates
+     *
+     * Pass the event's `data`: a "paid" event name only counts as paid when
+     * `data.status` is `paid` or `swept` (defence in depth). Without a status,
+     * invoice.paid / invoice.swept still count (their name implies it) but
+     * sweep.sent does not. A `partial_expired` status or a
+     * `partial_settlement` field is never paid.
      */
-    public static function classifyEvent(string $eventName): string
+    public static function classifyEvent(string $eventName, ?array $data = null): string
     {
         switch ($eventName) {
             case self::EVENT_INVOICE_PAID:
             case self::EVENT_INVOICE_SWEPT:
             case self::EVENT_SWEEP_SENT:
-                return 'paid';
+                return self::isPaidEvent($eventName, $data)
+                    ? 'paid'
+                    : (self::isPartialPayload($data) ? 'partial_forwarded' : 'ignore');
+            case self::EVENT_INVOICE_PARTIAL_FORWARDED:
+                return 'partial_forwarded';
             case self::EVENT_INVOICE_CONFIRMING:
                 return 'confirming';
             case self::EVENT_INVOICE_PARTIAL:
@@ -1384,6 +1398,65 @@ class Receivify
             default:
                 return 'ignore';
         }
+    }
+
+    /**
+     * True only when the event says the invoice is paid AND its payload agrees:
+     * the name is invoice.paid / invoice.swept / sweep.sent and `data.status`
+     * is `paid` or `swept`. A missing status is accepted for invoice.paid and
+     * invoice.swept only. A part payment (`partial_expired` status or a
+     * `partial_settlement` field) is never paid.
+     */
+    public static function isPaidEvent(string $eventName, ?array $data = null): bool
+    {
+        if ($eventName !== self::EVENT_INVOICE_PAID
+            && $eventName !== self::EVENT_INVOICE_SWEPT
+            && $eventName !== self::EVENT_SWEEP_SENT) {
+            return false;
+        }
+        if (self::isPartialPayload($data)) {
+            return false;
+        }
+        $status = (is_array($data) && isset($data['status']) && is_string($data['status'])) ? $data['status'] : '';
+        if ($status === '') {
+            return $eventName !== self::EVENT_SWEEP_SENT;
+        }
+        return $status === 'paid' || $status === 'swept';
+    }
+
+    /**
+     * Does this paid invoice cover the order? '' when it does, else the reason.
+     *
+     * An order's total can change after an invoice was made, and the earlier
+     * invoice's link stays payable: paying it must not complete the order. Pass
+     * the event's `data` (or getInvoice()) with the order's CURRENT total and
+     * currency, and release the order only on ''. Never less than the total,
+     * never another currency; one cent of rounding is allowed.
+     *
+     * @param string|int|float $orderTotal
+     */
+    public static function paidProblem(array $invoice, $orderTotal, string $orderCurrency): string
+    {
+        $currency = isset($invoice['fiat_currency']) ? strtoupper(trim((string) $invoice['fiat_currency'])) : '';
+        $price = isset($invoice['amount_fiat']) ? trim((string) $invoice['amount_fiat']) : '';
+        if ($currency === '' || !is_numeric($price) || !is_numeric($orderTotal)) {
+            return 'the invoice price is unknown';
+        }
+        if ($currency !== strtoupper(trim($orderCurrency))) {
+            return 'the invoice was for ' . $price . ' ' . $currency . ', the order is in ' . strtoupper(trim($orderCurrency));
+        }
+        if (round((float) $price * 100) + 1 < round((float) $orderTotal * 100)) {
+            return 'the invoice was for ' . $price . ' ' . $currency . ', the order total is now '
+                . number_format((float) $orderTotal, 2, '.', '') . ' ' . $currency;
+        }
+        return '';
+    }
+
+    private static function isPartialPayload(?array $data): bool
+    {
+        return is_array($data)
+            && ((isset($data['status']) && $data['status'] === 'partial_expired')
+                || (array_key_exists('partial_settlement', $data) && $data['partial_settlement'] !== null));
     }
 
     /* --------------------------------------------------------------- helpers */
