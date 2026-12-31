@@ -2,6 +2,10 @@
 
 All notable changes to Receivify for PrestaShop. Versions follow [semver](https://semver.org).
 
+## 1.4.6 (2026-12-31)
+
+- **Security hardening:** a payment whose reference is a bare order number is ignored, because another shop on the same Receivify account could have made it. Orders paid through this plugin are not affected.
+
 ## 1.4.5 (2026-12-26)
 
 - **Security: a paid invoice completes an order only when its price and currency cover the order's current total.** If the total went up after the invoice was made, the order is flagged for review instead.

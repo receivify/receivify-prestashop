@@ -406,7 +406,7 @@ class ReceivifyPayoutGate
 
 class Receivify
 {
-    const VERSION = '2.3.0';
+    const VERSION = '2.3.2';
 
     /** Default replay window for webhook timestamps, in seconds. */
     const DEFAULT_TOLERANCE_SECONDS = 300;
@@ -1325,14 +1325,14 @@ class Receivify
      * Returns null when the reference belongs to another shop, so a delivery
      * meant for a previous install can never touch an unrelated order here.
      * A bare reference with no `<platform>-<token>-` prefix is returned as-is
-     * when `$acceptLegacy` is true, so invoices created before references were
-     * prefixed still find their order.
+     * ONLY when `$acceptLegacy` is true. Off by default: with two shops on one
+     * account, a payment for "11" elsewhere would settle order 11 here.
      */
     public static function parseOrderReference(
         ?string $reference,
         string $platform,
         string $storeToken,
-        bool $acceptLegacy = true
+        bool $acceptLegacy = false
     ): ?string {
         $reference = (string) $reference;
         if ($reference === '') {

@@ -67,7 +67,7 @@ class ReceivifyPayments extends PaymentModule
     {
         $this->name = 'receivifypayments';
         $this->tab = 'payments_gateways';
-        $this->version = '1.4.5';
+        $this->version = '1.4.6';
         $this->author = 'Receivify';
         $this->need_instance = 0;
         $this->bootstrap = true;
